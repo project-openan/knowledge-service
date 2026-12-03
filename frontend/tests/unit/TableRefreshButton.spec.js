@@ -25,8 +25,10 @@ describe('TableRefreshButton（表格刷新按钮）', () => {
     // 成功图标挂在按钮里
     expect(wrapper.find('.table-refresh-success').exists()).toBe(true)
     expect(wrapper.find('.table-refresh-failure').exists()).toBe(false)
-    // 行内时间还带完整时间戳 title（date + time，比按钮里的 HH:MM 更细）
-    expect(status.attributes('title')).toMatch(/^\d{2}\/\d{2}\/\d{4}, \d{2}:\d{2}:\d{2}$/)
+    // 行内时间还带完整时间戳 title（date + time，比按钮里的 HH:MM 更细）。
+    // en-US 的 toLocaleString 不给单位数的月/日补零（如 12/3/2026、1/5/2026），
+    // 所以月/日只要求 1–2 位，时/分/秒仍要求两位。
+    expect(status.attributes('title')).toMatch(/^\d{1,2}\/\d{1,2}\/\d{4}, \d{2}:\d{2}:\d{2}$/)
   })
 
   it('inlineFeedback=false（浮层内）：反馈收进按钮 title，不渲染行内时间', async () => {
