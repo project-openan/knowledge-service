@@ -50,11 +50,22 @@ const props = defineProps({
 })
 
 const { refreshing, refreshedAt, refreshError, refresh } = useTableRefresh(() => props.refresh())
+// 显式指定 2-digit，保证时间戳固定宽度：locale 默认格式不补零（如 en-US 的 12/3/2026、9:05:04），
+// 会让依赖 \d{2} 的展示与测试在每月 1-9 号、凌晨 0-9 点时出现单数字。
 const time = computed(() => refreshedAt.value?.toLocaleTimeString(isGlobalZh ? 'zh-CN' : 'en-US', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
   hour12: false,
   timeZone: 'Asia/Shanghai'
 }))
 const fullTime = computed(() => refreshedAt.value?.toLocaleString(isGlobalZh ? 'zh-CN' : 'en-US', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
   hour12: false,
   timeZone: 'Asia/Shanghai'
 }))
