@@ -661,6 +661,20 @@ def test_router_reset_and_lazy_service(monkeypatch):
     assert model_router._service is None
 
 
+def test_build_default_service_invalidates_resolver_cache(monkeypatch):
+    """装配期可能已把空注册表缓存 30s；播种后必须失效，否则首屏下拉是空的。"""
+    from model import repository_pg, resolver, seed
+
+    monkeypatch.setattr(repository_pg, 'PgModelStore', lambda: object())
+    monkeypatch.setattr(seed, 'seed_if_empty', lambda store: 2)
+    invalidated = []
+    monkeypatch.setattr(resolver, 'invalidate', lambda: invalidated.append(True))
+
+    model_router._build_default_service()
+
+    assert invalidated == [True]
+
+
 def test_router_register_and_lifecycle_routes(monkeypatch):
     # 打桩探针：连接测试不发真实 HTTP（10.0.0.1 不可达会等满超时）
     monkeypatch.setattr(egress, 'post',

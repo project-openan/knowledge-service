@@ -63,9 +63,10 @@ jobs:
           for value in "$POSTGRES_PASSWORD" "$RKB_DB_PASSWORD" "$RKB_SECRET_KEY" "$RKB_ADMIN_PASSWORD"; do
             echo "::add-mask::$value"
           done
-          trap 'docker compose -f deploy/docker-compose.yml down -v' EXIT
+          trap 'docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ci.yml down -v' EXIT
           sudo sysctl -w vm.max_map_count=262144
-          docker compose -f deploy/docker-compose.yml up -d --build --wait
+          # 叠加 CI 用 mock 模型网关：图谱抽取端到端不依赖真实模型供应商。
+          docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ci.yml up -d --build --wait
           curl -fsS --retry 20 --retry-all-errors --retry-delay 2 http://localhost:8091/api/knowledge-service/v1/health
           python backend/tests/compose_smoke.py
           curl -fsS --retry 20 --retry-all-errors --retry-delay 2 http://localhost:8080/ -o /dev/null

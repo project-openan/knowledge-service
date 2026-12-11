@@ -196,6 +196,20 @@ MESSAGES = {
         'zh': '大模型不合法，大模型：{0}',
         'en': 'Invalid LLM model: {0}',
     },
+    'graph.extract.llm.required': {
+        'zh': '大模型不能为空，请选择要用于抽取的大模型',
+        'en': 'LLM model is required; select the model used for extraction',
+    },
+    'graph.extract.llm.endpoint.unconfigured': {
+        'zh': '未配置可用的大模型端点，请先在模型管理中登记模型，'
+              '或配置 GENERATION_GATEWAY_URL / MODEL_GATEWAY_URL',
+        'en': 'No usable LLM endpoint is configured; register a model in Model '
+              'Management or set GENERATION_GATEWAY_URL / MODEL_GATEWAY_URL',
+    },
+    'graph.extract.schema.required': {
+        'zh': '知识图谱模板不能为空，请选择图谱模板',
+        'en': 'Graph schema is required; select a graph schema template',
+    },
     'graph.extract.embedding.model.invalid': {
         'zh': '嵌入模型不合法，嵌入模型：{0}',
         'en': 'Invalid embedding model: {0}',

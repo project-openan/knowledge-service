@@ -25,6 +25,9 @@ from infrastructure.storage import backend as storage_backend_module
 from knowledge_base.task import runtime as kb_task_runtime
 from operators import bootstrap as operator_bootstrap
 
+#: 自动 fixture 会用桩替换它；测真身的用例从这里取回。
+_REAL_SEED_MODEL_REGISTRY = startup._seed_model_registry
+
 
 @pytest.fixture(autouse=True)
 def fresh_startup_state(monkeypatch):
@@ -45,6 +48,8 @@ def stubbed_dependencies(monkeypatch, tmp_path):
                         lambda: calls.setdefault('admin_seeded', True))
     monkeypatch.setattr(operator_bootstrap, 'ensure_default_operators',
                         lambda: calls.setdefault('operators_seeded', True))
+    monkeypatch.setattr(startup, '_seed_model_registry',
+                        lambda: calls.setdefault('models_seeded', True))
     monkeypatch.setattr(storage_backend_module, 'backend_name', lambda: 'local')
     monkeypatch.setattr(storage_backend_module, 'storage_backend',
                         lambda: calls.setdefault('storage_built', True))
@@ -74,6 +79,7 @@ def test_start_background_wires_auth_storage_and_seeds_defaults(stubbed_dependen
     assert stubbed_dependencies['log_path'] == str(tmp_path / 'logs')
     assert stubbed_dependencies['admin_seeded']
     assert stubbed_dependencies['operators_seeded']
+    assert stubbed_dependencies['models_seeded']
     assert stubbed_dependencies['storage_built']
     # 队列默认关闭（RKB_TASK_QUEUE_DB=0）→ start 不该被调
     assert 'kb_queue' not in stubbed_dependencies
@@ -101,6 +107,37 @@ def test_start_background_starts_task_queues_when_db_lane_enabled(stubbed_depend
 
     assert stubbed_dependencies['kb_queue']
     assert stubbed_dependencies['graph_queue']
+
+
+def test_seed_model_registry_invalidates_resolver_cache(monkeypatch):
+    import model.repository_pg as repository_pg
+    import model.resolver as resolver
+    import model.seed as seed
+
+    # 自动 fixture 会把 ``_seed_model_registry`` 换成桩；本用例要测真身。
+    monkeypatch.setattr(startup, '_seed_model_registry', _REAL_SEED_MODEL_REGISTRY)
+    monkeypatch.setattr(repository_pg, 'PgModelStore', lambda: object())
+    monkeypatch.setattr(seed, 'seed_if_empty', lambda store: 2)
+    invalidated = []
+    monkeypatch.setattr(resolver, 'invalidate', lambda: invalidated.append(True))
+
+    startup._seed_model_registry()
+
+    assert invalidated == [True]
+
+
+def test_seed_model_registry_never_blocks_startup(monkeypatch, caplog):
+    import model.repository_pg as repository_pg
+    import model.seed as seed
+
+    monkeypatch.setattr(startup, '_seed_model_registry', _REAL_SEED_MODEL_REGISTRY)
+    monkeypatch.setattr(repository_pg, 'PgModelStore', lambda: object())
+    monkeypatch.setattr(seed, 'seed_if_empty',
+                        lambda store: (_ for _ in ()).throw(RuntimeError('db down')))
+
+    startup._seed_model_registry()                # 不抛
+
+    assert 'model registry seeding skipped' in caplog.text
 
 
 def test_stop_background_shuts_down_both_runtimes(stubbed_dependencies):

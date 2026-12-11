@@ -230,6 +230,75 @@ def test_extract_graph_task_failure_is_generate_failed(v2_env, monkeypatch):
     assert 'Retcode.generate.graph.schema.fail' in caught.value.key
 
 
+def test_extract_graph_forces_graph_category_even_when_body_omits_it(v2_env, monkeypatch):
+    """``/graph-extractions`` 的语义就是建图谱库，category 不接受调用方漏传。
+
+    漏传时旧实现回落 1，建出「graph 表结构 + 文档类别」的混合行：
+    图谱页看不到，删库又走文档分支被 409 挡死。
+    """
+    from operators.service import operator_service
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {})
+
+    dto = {key: value for key, value in DTO.items() if key != 'category'}
+    graph_extract_v2_api.extract_graph([_upload()], json.dumps(dto), 'zh-CN',
+                                       'emp-1', 'org-1')
+
+    assert v2_env['created'][0]['category'] == 10
+
+
+def test_extract_graph_requires_llm_declared_by_operator(v2_env, monkeypatch):
+    from operators.service import operator_service
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {ids[0]: [{'arg_name': 'llm'}]})
+
+    with pytest.raises(KbApiError) as caught:
+        graph_extract_v2_api.extract_graph([_upload()], json.dumps(DTO), 'en', 'e', None)
+
+    assert caught.value.key == 'graph.extract.llm.required'
+    assert caught.value.code == '0004'
+    assert v2_env['created'] is None            # 校验在建库之前
+
+
+def test_extract_graph_requires_schema_declared_by_operator(v2_env, monkeypatch):
+    """专业算子缺 schemaId 时会 202 后在沙箱里 TypeError；提交期就回 400。"""
+    from operators.service import operator_service
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {ids[0]: [{'arg_name': 'llm'},
+                                              {'arg_name': 'schemaId'}]})
+    monkeypatch.setenv('MODEL_GATEWAY_URL', 'http://gateway.test')
+
+    dto = dict(DTO, kwargs={'llm': 'm1'})
+    with pytest.raises(KbApiError) as caught:
+        graph_extract_v2_api.extract_graph([_upload()], json.dumps(dto), 'en', 'e', None)
+
+    assert caught.value.key == 'graph.extract.schema.required'
+    assert v2_env['created'] is None
+
+
+def test_extract_graph_rejects_unconfigured_llm_endpoint(v2_env, monkeypatch):
+    """没有 MODEL_GATEWAY_URL / GENERATION_GATEWAY_URL / 注册表行时提前拒绝。"""
+    from operators.service import operator_service
+    from model import resolver
+
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {ids[0]: [{'arg_name': 'llm'}]})
+    monkeypatch.delenv('MODEL_GATEWAY_URL', raising=False)
+    monkeypatch.delenv('GENERATION_GATEWAY_URL', raising=False)
+    monkeypatch.setattr(
+        resolver, 'resolve',
+        lambda *args, **kwargs: resolver.ResolvedEndpoint(
+            kind='llm', model_name='m1', api_model='m1',
+            url='http://model-gateway:8000/v1/chat/completions', origin='env'))
+
+    dto = dict(DTO, kwargs={'llm': 'm1'})
+    with pytest.raises(KbApiError) as caught:
+        graph_extract_v2_api.extract_graph([_upload()], json.dumps(dto), 'en', 'e', None)
+
+    assert caught.value.key == 'graph.extract.llm.endpoint.unconfigured'
+    assert v2_env['created'] is None
+
+
 def test_update_graph_full_flow(v2_env):
     v2_env['kbase_row'] = {'kbase_id': 'kb1', 'category': 10, 'schema_id': 's-1',
                            'schema_obj': '{"schema_id": "s-1"}'}
@@ -244,6 +313,21 @@ def test_update_graph_full_flow(v2_env):
     assert payload['schemaObj'] == {'schema_id': 's-1'}
     assert [item[0] for item in v2_env['submitted']] == ['u']
     assert v2_env['submitted'][0][1] == 'task-1'
+
+
+def test_update_graph_schema_operator_without_stored_schema_is_0004(v2_env, monkeypatch):
+    """更新时 schema 来自库里；专业算子没有它就会在沙箱里缺参数 → 提前 400。"""
+    from operators.service import operator_service
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {ids[0]: [{'arg_name': 'schemaId'}]})
+    v2_env['kbase_row'] = {'kbase_id': 'kb1', 'category': 10, 'schema_id': 's-1'}
+    v2_env['consumes_schema'] = True
+
+    body = json.dumps({'name': 'kb-name', 'props': {}, 'operatorId': 5})
+    with pytest.raises(KbApiError) as caught:
+        graph_extract_v2_api.update_graph('kb1', [], body, '[]', '[]', 'en', 'e', None)
+
+    assert caught.value.key == 'graph.extract.schema.required'
 
 
 def test_update_graph_missing_or_document_kbase(v2_env):

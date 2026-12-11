@@ -104,6 +104,8 @@ def test_call_operator_skips_schema_for_general_operator(monkeypatch):
     """
     from graph.repository import graph_schema_store
 
+    # 配了部署网关时，``.env`` 播种/回落模型不下发 llmConfig（既有行为）。
+    monkeypatch.setenv('MODEL_GATEWAY_URL', 'http://gateway.test')
     monkeypatch.setattr(graph_schema_store, 'get_schema_by_id',
                         lambda _sid: pytest.fail('通用算子不该解析 schema'))
     captured = _capture_graph_extract(monkeypatch, -6, ['chunkSize', 'llm', 'overlap'])
@@ -219,6 +221,7 @@ def test_endpoint_config_carries_key_and_thinking_payload(monkeypatch):
 
 def test_env_seeded_model_keeps_the_fixed_gateway(monkeypatch):
     """``.env`` 播种的模型（source=env）**不下发** —— 抽图端点固定走部署网关。"""
+    monkeypatch.setenv('MODEL_GATEWAY_URL', 'http://gateway.test')
     _fake_resolve(monkeypatch, _resolved(
         model_name='deepseek-chat', api_model='deepseek-chat',
         url='http://10.0.0.51:4000/v1/chat/completions', source='env'))
@@ -232,6 +235,7 @@ def test_env_seeded_model_keeps_the_fixed_gateway(monkeypatch):
 
 def test_env_fallback_model_keeps_the_fixed_gateway(monkeypatch):
     """注册表里查不到（``origin='env'`` 回落）也不下发 —— 固定走部署网关。"""
+    monkeypatch.setenv('MODEL_GATEWAY_URL', 'http://gateway.test')
     _fake_resolve(monkeypatch, _resolved(
         model_name='unknown', api_model='unknown', url='http://env-gw/v1/chat/completions',
         origin='env', source='env'))
@@ -241,6 +245,42 @@ def test_env_fallback_model_keeps_the_fixed_gateway(monkeypatch):
                       -6, '/p.py', '/f.md', api.NO_SCHEMA_ID)
 
     assert 'llmConfig' not in _last_operator_kwargs(captured)
+
+
+def test_env_seeded_model_gets_endpoint_when_deployment_gateway_is_unset(monkeypatch):
+    """没配 ``MODEL_GATEWAY_URL`` 时必须下发解析结果。
+
+    compose 会把未设置的变量注入成空串；算子自己拼出的地址没有 scheme。
+    交付环境只配 ``GENERATION_GATEWAY_URL`` 是常态，不能让它 202 后跑成 103。
+    """
+    monkeypatch.delenv('MODEL_GATEWAY_URL', raising=False)
+    _fake_resolve(monkeypatch, _resolved(
+        model_name='deepseek-chat', api_model='deepseek-chat',
+        url='http://10.0.0.51:4000/v1/chat/completions', source='env'))
+    captured = _capture_graph_extract(monkeypatch, -6, ['llm'])
+
+    api.call_operator({'kbId': 'k', 'kwargs': {'llm': 'deepseek-chat'}},
+                      -6, '/p.py', '/f.md', api.NO_SCHEMA_ID)
+
+    assert _last_operator_kwargs(captured)['llmConfig'] == {
+        'url': 'http://10.0.0.51:4000/v1/chat/completions',
+        'model': 'deepseek-chat',
+    }
+
+
+def test_env_fallback_model_gets_endpoint_when_deployment_gateway_is_unset(monkeypatch):
+    """注册表也查不到时，``GENERATION_GATEWAY_URL`` 的回落端点同样要下发。"""
+    monkeypatch.delenv('MODEL_GATEWAY_URL', raising=False)
+    _fake_resolve(monkeypatch, _resolved(
+        model_name='unknown', api_model='unknown',
+        url='http://env-gw/v1/chat/completions', origin='env', source='env'))
+    captured = _capture_graph_extract(monkeypatch, -6, ['llm'])
+
+    api.call_operator({'kbId': 'k', 'kwargs': {'llm': 'unknown'}},
+                      -6, '/p.py', '/f.md', api.NO_SCHEMA_ID)
+
+    assert _last_operator_kwargs(captured)['llmConfig'] == {
+        'url': 'http://env-gw/v1/chat/completions', 'model': 'unknown'}
 
 
 def test_no_llm_does_not_touch_the_registry(monkeypatch):

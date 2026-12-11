@@ -565,11 +565,11 @@ def test_create_kbase_route_selects_v2_for_graph(monkeypatch):
     routed = []
 
     def fake_v2(payload, emp_no, org_id, language=''):
-        routed.append('v2')
+        routed.append(('v2', payload.get('category')))
         return {'id': 'g1'}
 
     def fake_v1(payload, emp_no, org_id, language=''):
-        routed.append('v1')
+        routed.append(('v1', payload.get('category')))
         return {'id': 'd1'}
 
     monkeypatch.setattr(kbase_v2_service, 'create_kbase', fake_v2)
@@ -578,11 +578,12 @@ def test_create_kbase_route_selects_v2_for_graph(monkeypatch):
     client = _client()
     assert client.post(f'{RKB_PREFIX}/knowledge-bases?type=graph',
                        json={'name': 'x'}).status_code in (200, 201)
-    assert routed[-1] == 'v2'
+    # 路由级语义说了算：body 没带 category 也必须按图谱库（10）建
+    assert routed[-1] == ('v2', 10)
 
     assert client.post(f'{RKB_PREFIX}/knowledge-bases',
                        json={'name': 'x'}).status_code in (200, 201)
-    assert routed[-1] == 'v1'
+    assert routed[-1] == ('v1', None)
 
     # 空请求体 → body_required
     assert client.post(f'{RKB_PREFIX}/knowledge-bases').status_code == 400

@@ -101,12 +101,22 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
         graph_extract_store.update_task_status(
             task_id, graph_extract_store.STATUS_RUNNING, 30)
 
+        # 更新请求可以不带 ``schemaId``（schema 用的是库里的那份，见
+        # ``create_update_task``）。以前只读 ``dto``，专业算子的更新会因此**不注入
+        # ``schema`` 位置参数** → 沙箱里 TypeError → 103。这里用缓存 id 兜底，
+        # 同时把 ``dto`` 补齐，供后面的 ``_resolve_schema`` 使用。
+        schema_id = dto.get('schemaId')
+        if (not schema_id or str(schema_id) == graph_extract_api.NO_SCHEMA_ID) \
+                and cache_schema_id:
+            schema_id = cache_schema_id
+            dto['schemaId'] = schema_id
+
         # ``schemaObj`` 注入 args —— **只给专业算子**：通用算子（-6）的
         # ``graph_extract`` 签名里没有 ``schema`` 形参，塞了直接 TypeError。
         # 不能只判 schemaObj / schemaId（「带 schemaId ⟺ 专业算子」的假设不成立），
         # 还要按算子维度判断，见 ``graph_extract_api.operator_consumes_schema``。
         args = list(dto.get('args') or [])
-        schema_id = dto.get('schemaId')
+        schema_obj = graph_extract_api.normalize_operator_schema(schema_obj)
         if (schema_obj is not None and schema_id and str(schema_id).strip()
                 and graph_extract_api.operator_consumes_schema(dto.get('operatorId'))):
             args.append({'argName': 'schema', 'argType': 'object',
@@ -135,7 +145,13 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
             graph_extract_store.update_task_status(
                 task_id, graph_extract_store.STATUS_FAIL, 0, str(error))
             kbase_store.update_process(kb_id, STATUS_GENERATING_FAIL, 100)
-            kbase_store.update_fail_reason(kb_id, *FAIL_REASON_GENERATE)
+            # 通用文案会把真实原因（缺 schema / 缺 llm / 端点不可达）吞掉，
+            # 只剩「算子执行异常」；把算子抛上来的细节一并落库。
+            detail = _failure_detail(error)
+            kbase_store.update_fail_reason(
+                kb_id,
+                f'{FAIL_REASON_GENERATE[0]}（{detail}）',
+                f'{FAIL_REASON_GENERATE[1]} ({detail})')
             return
 
         cancellation.raise_if_cancelled()
@@ -191,6 +207,21 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
     finally:
         if tmp_dir:
             shutil.rmtree(os.path.dirname(tmp_dir), ignore_errors=True)
+
+
+def _failure_detail(error, limit: int = 500) -> str:
+    """落 ``failReason`` 的算子错误摘要：保留真实原因，限制长度。"""
+    text = str(error).strip() or error.__class__.__name__
+    return text[:limit]
+
+
+def _normalize_operator_schema(schema_obj: Optional[dict]) -> Optional[dict]:
+    """兼容入口：实现已挪到 :func:`graph_extract_api.normalize_operator_schema`。
+
+    两个注入点（``_run`` 与 ``call_operator``）必须用同一份归一化逻辑，否则
+    后者从库里重读的 schema 会覆盖前者补好的默认值。
+    """
+    return graph_extract_api.normalize_operator_schema(schema_obj)
 
 
 def _call_operator(dto: dict, tmp_dir: str, schema_id) -> list[dict]:

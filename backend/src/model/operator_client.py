@@ -4,6 +4,8 @@ import os
 import time
 from typing import List
 
+from requests.exceptions import InvalidSchema, InvalidURL, MissingSchema
+
 from infrastructure.http import egress
 
 # 模型网关：替换原微服务总线发现 + config/service_infos.json（v1 改为环境变量直连）。
@@ -130,6 +132,12 @@ def invoke_llm(messages: List, model: str = '', temperature: float = 0.1, reques
             # 不重试：确定性失败（模型名不存在 / 鉴权失败 / 路径不对）。
             logging.error('%s', error)
             raise RuntimeError(str(error)) from error
+        except (MissingSchema, InvalidSchema, InvalidURL) as error:
+            # 地址本身是坏的（``MODEL_GATEWAY_URL`` 被注入成空串时会拼出
+            # ``/v1/chat/completions``）。重试 20 次也不会变好，反而把
+            # 「没配端点」拖成二十分钟后的一句通用失败。
+            logging.error('LLM endpoint is invalid: %s', error)
+            raise RuntimeError(f'request-gateway-failed: {error}') from error
         except Exception as e:
             last_error = e
             logging.exception("Attempt %d failed: %s", attempt, e)

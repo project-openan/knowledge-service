@@ -143,6 +143,8 @@ def test_run_operator_failure_marks_generate_failed(run_env):
     assert run_env['task_status'][-1] == ('FAIL', 0, 'operator crashed')
     assert (103, 100) in run_env['kbase_status']
     assert any('算子执行异常' in reason for reason in run_env['fail_reasons'])
+    # 通用文案之外要带算子真实原因，否则排障只能看到「算子执行异常」
+    assert any('operator crashed' in reason for reason in run_env['fail_reasons'])
 
 
 def test_run_operator_rejects_non_zero_code(run_env):
@@ -315,3 +317,58 @@ def test_resolve_schema_without_schema_id_uses_cache(run_env):
     actual, obj = svc._resolve_schema('t-1', dto, {'schema_id': 'x'}, [],
                                       cache_schema_id='cached')
     assert actual == 'cached'
+
+
+def test_normalize_operator_schema_fills_documented_optional_fields():
+    """GraphSchema 文档把 is_embedding/is_index/direction 标为可选，
+    专业算子的 pydantic 模型却要求必填 —— 注入前统一补默认值。"""
+    # ``to_schema_obj`` 会把可选字段写成 None（而不是删键）
+    schema = {
+        'entities': [{'entity_type': 'Person',
+                      'properties': [{'name': 'name', 'is_index': None,
+                                      'is_primary': None, 'is_embedding': None}]}],
+        'edges': [{'edge_type': 'Knows', 'direction': None,
+                   'properties': [{'name': 'since', 'is_index': None}]}],
+    }
+
+    normalized = svc._normalize_operator_schema(schema)
+
+    prop = normalized['entities'][0]['properties'][0]
+    assert prop == {'name': 'name', 'is_primary': False,
+                    'is_embedding': False, 'is_index': False}
+    assert normalized['edges'][0]['direction'] == 'one-way'
+    assert normalized['edges'][0]['properties'][0]['is_index'] is False
+    # 不原地改调用方对象（输入里的 None 保持原样）
+    assert schema['entities'][0]['properties'][0]['is_index'] is None
+    assert normalized['entities'][0]['properties'][0] is not \
+        schema['entities'][0]['properties'][0]
+    assert svc._normalize_operator_schema(None) is None
+
+
+def test_run_update_injects_cached_schema_when_dto_omits_schema_id(run_env, monkeypatch):
+    """更新请求不带 schemaId 时，专业算子也必须拿到库里的 schema 位置参数。"""
+    from graph.service import graph_extract_api
+
+    captured = {}
+
+    def fake_call(dto, *args, **kwargs):
+        captured['dto'] = dto
+        return {'code': '0'}
+
+    monkeypatch.setattr(graph_extract_api, 'call_operator', fake_call)
+    run_env['consumes_schema'] = True
+
+    dto = {'kbId': 'kb1', 'operatorId': -5, 'args': [],
+           'kwargs': {'llm': 'm1'}, 'fileFormat': 'md'}
+    schema_obj = {'schema_id': 's-1',
+                  'entities': [{'properties': [{'name': 'n'}]}], 'edges': []}
+
+    svc._run('t-1', run_env['tmp_dir'], dto, schema_obj, is_update=True,
+             cache_schema_id='s-1')
+
+    schema_args = [arg for arg in captured['dto']['args']
+                   if arg.get('argName') == 'schema']
+    assert len(schema_args) == 1
+    assert schema_args[0]['defaultValue']['schema_id'] == 's-1'
+    assert schema_args[0]['defaultValue']['entities'][0]['properties'][0]['is_index'] is False
+    assert captured['dto']['schemaId'] == 's-1'

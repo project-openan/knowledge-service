@@ -43,6 +43,12 @@ def start_background():
 
     operator_bootstrap.ensure_default_operators()
 
+    # 模型注册表同样要在**第一次请求之前**播种：/system/embedding-models、
+    # /system/llm-models 都直接读注册表，而懒播种只挂在 /models 上 ——
+    # 新装部署如果没人先打开「模型管理」，建图页的 Embedding 下拉是空的，
+    # 构建按钮永远不可用（图谱领域看起来「整个没工作」）。
+    _seed_model_registry()
+
     # 文件域后端：显式构造一次，把「选了 minio 但 SDK 没装 / 端点没配」这类配置
     # 错误暴露在启动期，而不是第一次上传时。
     from infrastructure.storage.backend import backend_name, storage_backend
@@ -59,6 +65,33 @@ def start_background():
 
         task_runtime.start()
         graph_task_runtime.start()
+
+
+def _seed_model_registry() -> None:
+    """把 ``deploy/.env`` 里的模型播种进注册表（幂等，失败只记日志）。
+
+    注册表是模型清单的权威来源，``/system/embedding-models`` 与
+    ``/system/llm-models`` 都只读它；懒播种挂在 ``/models`` 上，而建图页不会先
+    调那个接口。启动期播种让「新装部署的下拉」与「.env 里配的模型」一致。
+    播种后失效解析层缓存（进程刚起通常还没读，但热重载场景下有）。
+    """
+    try:
+        from model.repository_pg import PgModelStore
+        from model.seed import seed_if_empty
+
+        written = seed_if_empty(PgModelStore())
+        if written:
+            log.info('model registry seeded %d row(s) from deploy config', written)
+    except Exception:                                              # noqa: BLE001
+        # 与 admin / 算子播种同策略：注册表不可用时不阻断启动，解析层会回落 .env。
+        log.warning('model registry seeding skipped', exc_info=True)
+    finally:
+        # **无条件失效**：装配期（``build_router`` / 画布能力快照）可能已经读过
+        # 注册表并把空结果缓存了 30s；即使这次 ``seed_if_empty`` 返回 0，
+        # 也要清掉那份缓存，否则首屏的下拉仍是空的。
+        from model import resolver
+
+        resolver.invalidate()
 
 
 def stop_background():

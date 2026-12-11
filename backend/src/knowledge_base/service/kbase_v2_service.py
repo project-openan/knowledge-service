@@ -331,6 +331,28 @@ def _search_file_by_kb_id(kbase_id: str) -> list:
     return vos
 
 
+def is_graph_kbase(row: Optional[dict]) -> bool:
+    """这一行是不是图谱库（含**历史误建**的「图谱结构 + 文档类别」混合行）。
+
+    只看 ``category`` 不够：``/graph-extractions`` 早期允许调用方省略
+    ``category``，于是建出 ``category=1`` 但带 ``operator_id`` / ``graph_`` 前缀的
+    行；删库走文档分支时会被「库内仍有文件」挡成 409，控制台又没有先删文档的顺序。
+    这些行必须按图谱库的级联删除处理。
+    """
+    if not isinstance(row, dict):
+        return False
+    if str(row.get('category')) == str(CATEGORY_KNOWLEDGE_GRAPH):
+        return True
+    table_name = str(row.get('table_name') or '')
+    es_index_name = str(row.get('es_index_name') or '')
+    if table_name.startswith(TABLE_PREFIX_GRAPH + '_'):
+        return True
+    if es_index_name.startswith(GRAPH_ES_INDEX_PREFIX):
+        return True
+    # 文档库从不写 ``operator_id``（只有抽图链路会写）；非空即图谱遗留行。
+    return row.get('operator_id') is not None
+
+
 def delete_kbase(kbase_id: str, emp_no: str = '') -> None:
     """``POST /kbase/delete/{id}``：图谱库与文档库**分两条路**。"""
     row = kbase_store.select_kbase_by_id(kbase_id)
@@ -346,7 +368,7 @@ def delete_kbase(kbase_id: str, emp_no: str = '') -> None:
     pk_id = row.get('id')
     storage_registry_store.begin_delete(kbase_id)
     try:
-        if str(row.get('category')) == str(CATEGORY_KNOWLEDGE_GRAPH):
+        if is_graph_kbase(row):
             _delete_graph(row, pk_id, emp_no)
         else:
             _delete_document(row, pk_id, emp_no)
@@ -378,6 +400,15 @@ def _delete_graph(row: dict, pk_id: int, emp_no: str) -> None:
 
     # ⚠️ 只 drop 这两张；``graph_<uuid>`` 主表**不删**（见模块注释）
     graph_lifecycle.drop_chunk_and_vector_tables(kbase_id)
+
+    # 历史误建行（category=1 但走了抽图）建的是 ``doc_<id>_vector/_chunk``，
+    # 上面那两张 ``graph_`` 表并不存在；按行上的真实 table_name 补删，避免孤儿表。
+    table_name = str(row.get('table_name') or '')
+    if table_name and not table_name.startswith(TABLE_PREFIX_GRAPH + '_'):
+        from infrastructure.db import ddl, identifiers
+
+        ddl.drop_table(table_name)
+        ddl.drop_table(identifiers.chunk_table_for(table_name))
 
     # 最后删除：前面任何一步失败时，库仍然可见、可再次调用删除。
     kbase_store.delete_kbase_row(kbase_id)
