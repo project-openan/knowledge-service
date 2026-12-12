@@ -260,6 +260,21 @@ def test_extract_graph_requires_llm_declared_by_operator(v2_env, monkeypatch):
     assert v2_env['created'] is None            # 校验在建库之前
 
 
+def test_declared_args_lookup_uses_operator_primary_key(v2_env, monkeypatch):
+    """参数表按主键分组：不能拿请求里的业务 operatorId 当键。"""
+    from operators.service import operator_service
+
+    monkeypatch.setattr(operator_service, 'get_operator_row',
+                        lambda _oid: {'id': 99})
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {99: [{'arg_name': 'llm'}]})
+
+    with pytest.raises(KbApiError) as caught:
+        graph_extract_v2_api.extract_graph([_upload()], json.dumps(DTO), 'en', 'e', None)
+
+    assert caught.value.key == 'graph.extract.llm.required'
+
+
 def test_extract_graph_requires_schema_declared_by_operator(v2_env, monkeypatch):
     """专业算子缺 schemaId 时会 202 后在沙箱里 TypeError；提交期就回 400。"""
     from operators.service import operator_service
@@ -274,6 +289,23 @@ def test_extract_graph_requires_schema_declared_by_operator(v2_env, monkeypatch)
 
     assert caught.value.key == 'graph.extract.schema.required'
     assert v2_env['created'] is None
+
+
+def test_llm_endpoint_resolution_failure_does_not_block_submission(v2_env, monkeypatch):
+    """解析层异常按「不可判定」放行：增强校验不能把原本能建的图变成 5xx。"""
+    from operators.service import operator_service
+    from model import resolver
+
+    monkeypatch.setattr(operator_service, 'list_params_by_operator_ids',
+                        lambda ids: {ids[0]: [{'arg_name': 'llm'}]})
+    monkeypatch.setattr(resolver, 'resolve',
+                        lambda *args, **kwargs: (_ for _ in ()).throw(
+                            RuntimeError('registry down')))
+
+    dto = dict(DTO, kwargs={'llm': 'm1'})
+    graph_extract_v2_api.extract_graph([_upload()], json.dumps(dto), 'en', 'e', None)
+
+    assert v2_env['created'] is not None
 
 
 def test_extract_graph_rejects_unconfigured_llm_endpoint(v2_env, monkeypatch):

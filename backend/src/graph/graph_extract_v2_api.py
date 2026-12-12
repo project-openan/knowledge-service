@@ -296,25 +296,27 @@ def validate_graph_extract_request(dto: dict, require_schema: bool = True) -> No
 def _operator_declared_args(operator_id) -> set[str]:
     """算子自己声明的参数名（``operator_param`` 行）。
 
+    先取算子行再用它的**主键**查参数表 —— 与 ``operator_consumes_schema`` 同一口径。
+    不能拿请求里的 ``operatorId`` 直接当分组键：那只是「业务 id 恰好等于主键」的
+    现状，参数表接口按主键分组。
+
     读不到（库抖动 / 单测环境没库）时返回空集 = **不额外拦截**：这条校验是
     「把异步 103 提前成 4xx」的增强，不该因为参数表读失败而阻断正常抽图。
     """
     from operators.service import operator_service
 
     try:
-        grouped = operator_service.list_params_by_operator_ids([operator_id])
+        row = operator_service.get_operator_row(operator_id)
+        if row is None:
+            return set()
+        operator_pk = row.get('id')
+        grouped = operator_service.list_params_by_operator_ids([operator_pk])
     except Exception:                                              # noqa: BLE001
         log.warning('failed to read operator params for %s; '
                     'skip required-arg check', operator_id, exc_info=True)
         return set()
-    params = grouped.get(operator_id)
-    if params is None:
-        # ``operatorId`` 可能是 int/str 两种绑定结果，按字符串兜一次
-        for key, value in grouped.items():
-            if str(key) == str(operator_id):
-                params = value
-                break
-    return {str(param.get('arg_name')) for param in params or []
+    return {str(param.get('arg_name'))
+            for param in grouped.get(operator_pk) or []
             if param.get('arg_name')}
 
 
@@ -346,8 +348,15 @@ def _validate_llm_endpoint(llm) -> None:
     """
     from model import resolver
 
-    endpoint = resolver.resolve('llm', str(llm), operation='chat',
-                                thinking_profile='aux')
+    try:
+        endpoint = resolver.resolve('llm', str(llm), operation='chat',
+                                    thinking_profile='aux')
+    except Exception:                                              # noqa: BLE001
+        # 解析层本身承诺「永不抛错」，但这里仍是提交路径上的新增依赖：
+        # 注册表/思考预置异常时按「不可判定」放行，不能把原本能建的图变成 5xx。
+        log.warning('failed to resolve LLM endpoint for %r; skip check',
+                    llm, exc_info=True)
+        return
     if endpoint.origin == 'registry' and endpoint.url:
         return
     if (os.environ.get('MODEL_GATEWAY_URL') or '').strip():

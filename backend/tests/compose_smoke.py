@@ -93,10 +93,27 @@ def main():
                                f'got {rejected.status_code}: {rejected.text[:500]}')
 
         # 2) 通用算子完整跑通：建库 → 算子 → 导入 → 状态 5，且库里真有实体/边。
+        #    叠加层刻意不配 MODEL_GATEWAY_URL，所以 embedding 不会从 .env 播种；
+        #    模拟用户在「模型管理」页登记一个端点（这条链也顺带被验证）。
         embedding_models = request(session, 'GET', '/system/embedding-models', 200).json()
         if not embedding_models:
-            raise RuntimeError('embedding model list is empty; '
-                               'model registry seeding did not run')
+            created = session.post(f'{BASE}/models', timeout=20, json={
+                'modelKind': 'embedding',
+                'modelName': 'bge-base-zh-v1.5',
+                'displayName': 'bge-base-zh-v1.5',
+                'baseUrl': 'http://mock-model-gateway:8000',
+                'embeddingsPath': '/embeddings',
+                'dimension': 1024,
+                'enabled': True,
+                'isDefault': True,
+            })
+            if created.status_code not in (201, 409):
+                raise RuntimeError(f'failed to register embedding model: '
+                                   f'{created.status_code}: {created.text[:500]}')
+            embedding_models = request(
+                session, 'GET', '/system/embedding-models', 200).json()
+        if not embedding_models:
+            raise RuntimeError('embedding model list is still empty after registration')
         # 故意不传 category：端点必须自己钉成图谱库（10）。
         accepted = submit_graph_extraction(
             session, 'Graph smoke test', -6, embedding_model=embedding_models[0])

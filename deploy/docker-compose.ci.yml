@@ -20,12 +20,13 @@ services:
       mock-model-gateway:
         condition: service_started
     environment:
-      # 算子沙箱里真正发请求的是这两个地址；mock 同时提供 chat / embeddings。
-      MODEL_GATEWAY_URL: http://mock-model-gateway:8000
+      # 交付环境的常见形态：只配 GENERATION_GATEWAY_URL，MODEL_GATEWAY_URL 为空。
+      # 这样抽图必须走「父进程解析端点 → llmConfig 下发」这条新分支；
+      # embeddings 由 smoke 通过模型管理接口登记（source=user）后使用 mock。
+      MODEL_GATEWAY_URL: ""
       MODEL_GATEWAY_EMBEDDINGS_PATH: /embeddings
       MODEL_GATEWAY_API_KEY: ""
       GENERATION_GATEWAY_URL: http://mock-model-gateway:8000/v1
       GENERATION_API_KEY: ""
-      # 让 startup 的模型播种有内容（同时验证播种链路）。
+      # 让 startup 的 LLM 播种有内容（同时验证播种链路）。
       RKB_FLOW_LLM_MODELS: deepseek-chat=DeepSeek Chat
-      EMBEDDING_MODEL_NAME: bge-base-zh-v1.5

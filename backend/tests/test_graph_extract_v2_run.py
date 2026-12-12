@@ -147,6 +147,23 @@ def test_run_operator_failure_marks_generate_failed(run_env):
     assert any('operator crashed' in reason for reason in run_env['fail_reasons'])
 
 
+def test_failure_detail_redacts_endpoint_paths_and_tokens():
+    """``failReason`` 用户可见：内部地址/路径/凭据只能进日志。"""
+    detail = svc._failure_detail(RuntimeError(
+        'request-gateway-failed: http://10.0.0.5:4000/v1/chat/completions '
+        'api_key=sk-abcdef /data/kb/tmp/abc/input'))
+
+    assert '10.0.0.5' not in detail
+    assert '/data/' not in detail
+    assert 'sk-abcdef' not in detail
+    assert 'request-gateway-failed' in detail      # 可供排障的稳定部分保留
+
+
+def test_failure_detail_keeps_stable_operator_message():
+    message = '未提取到任何与schema相关的有效实体'
+    assert svc._failure_detail(RuntimeError(message)) == message
+
+
 def test_run_operator_rejects_non_zero_code(run_env):
     from graph.service import graph_extract_api
 
@@ -322,6 +339,8 @@ def test_resolve_schema_without_schema_id_uses_cache(run_env):
 def test_normalize_operator_schema_fills_documented_optional_fields():
     """GraphSchema 文档把 is_embedding/is_index/direction 标为可选，
     专业算子的 pydantic 模型却要求必填 —— 注入前统一补默认值。"""
+    from graph.service import graph_extract_api
+
     # ``to_schema_obj`` 会把可选字段写成 None（而不是删键）
     schema = {
         'entities': [{'entity_type': 'Person',
@@ -331,7 +350,7 @@ def test_normalize_operator_schema_fills_documented_optional_fields():
                    'properties': [{'name': 'since', 'is_index': None}]}],
     }
 
-    normalized = svc._normalize_operator_schema(schema)
+    normalized = graph_extract_api.normalize_operator_schema(schema)
 
     prop = normalized['entities'][0]['properties'][0]
     assert prop == {'name': 'name', 'is_primary': False,
@@ -342,7 +361,7 @@ def test_normalize_operator_schema_fills_documented_optional_fields():
     assert schema['entities'][0]['properties'][0]['is_index'] is None
     assert normalized['entities'][0]['properties'][0] is not \
         schema['entities'][0]['properties'][0]
-    assert svc._normalize_operator_schema(None) is None
+    assert graph_extract_api.normalize_operator_schema(None) is None
 
 
 def test_run_update_injects_cached_schema_when_dto_omits_schema_id(run_env, monkeypatch):

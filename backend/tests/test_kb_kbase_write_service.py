@@ -326,7 +326,8 @@ def test_delete_kbase_delegates_legacy_graph_row_to_v2(write_env, monkeypatch):
     monkeypatch.setattr(
         ws.kbase_store, 'select_kbase_by_id',
         lambda _: {'kbase_id': 'g2', 'category': 1, 'id': 6,
-                   'operator_id': -5, 'table_name': 'doc_g2_vector'})
+                   'operator_id': -5, 'schema_id': 'None',
+                   'table_name': 'doc_g2_vector'})
     monkeypatch.setattr(ws.kbase_store, 'count_files', lambda _: 3)
     delegated = []
 

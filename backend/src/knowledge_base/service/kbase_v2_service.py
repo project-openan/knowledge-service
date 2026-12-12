@@ -349,8 +349,14 @@ def is_graph_kbase(row: Optional[dict]) -> bool:
         return True
     if es_index_name.startswith(GRAPH_ES_INDEX_PREFIX):
         return True
-    # 文档库从不写 ``operator_id``（只有抽图链路会写）；非空即图谱遗留行。
-    return row.get('operator_id') is not None
+    # 历史误建行：``operator_id`` 是抽图链路写的标记，但**不能只凭它** ——
+    # 万一有文档库行被别的路径写入了 operator_id，按图谱级联删除会绕过
+    # 「非空库不许删」的保护。抽图链路还一定会写 ``schema_id``（哪怕字面量
+    # ``"None"``），文档库不会，两条同时满足才认。
+    schema_id = row.get('schema_id')
+    return (row.get('operator_id') is not None
+            and schema_id is not None
+            and str(schema_id).strip() != '')
 
 
 def delete_kbase(kbase_id: str, emp_no: str = '') -> None:
@@ -403,12 +409,18 @@ def _delete_graph(row: dict, pk_id: int, emp_no: str) -> None:
 
     # 历史误建行（category=1 但走了抽图）建的是 ``doc_<id>_vector/_chunk``，
     # 上面那两张 ``graph_`` 表并不存在；按行上的真实 table_name 补删，避免孤儿表。
+    # **只删已知的文档库表形态**：table_name 是外部数据，不能变成任意表的 drop 入口。
     table_name = str(row.get('table_name') or '')
     if table_name and not table_name.startswith(TABLE_PREFIX_GRAPH + '_'):
-        from infrastructure.db import ddl, identifiers
+        if (table_name.startswith(TABLE_PREFIX_DOCUMENT + '_')
+                and table_name.endswith('_vector')):
+            from infrastructure.db import ddl, identifiers
 
-        ddl.drop_table(table_name)
-        ddl.drop_table(identifiers.chunk_table_for(table_name))
+            ddl.drop_table(table_name)
+            ddl.drop_table(identifiers.chunk_table_for(table_name))
+        else:
+            log.warning('skip dropping unexpected table %s for legacy graph kbase %s',
+                        table_name, kbase_id)
 
     # 最后删除：前面任何一步失败时，库仍然可见、可再次调用删除。
     kbase_store.delete_kbase_row(kbase_id)
