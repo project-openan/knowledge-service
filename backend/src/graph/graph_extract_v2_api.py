@@ -101,6 +101,11 @@ def extract_graph(files: list[UploadedFile], data_json: str, language: str,
                   emp_no: str, org_id: Optional[str]) -> dict:
     """``POST /graph/extract``。返回**窄 ``KbaseVO``**（新库）。"""
     dto = parse_dto(data_json)
+    # 这条端点的语义就是「建图谱库」。``parse_dto`` 保留 DTO 的 category 默认值 1
+    # 只是为了对齐上游契约；真正的落库类别必须在这里钉死 —— 否则调用方漏传
+    # ``category`` 会建出「图谱表结构 + 文档库类别」的混合行（删库走文档分支、
+    # 有文件就 409）。见 ``graph_extract_v2_api`` 的 P2 回归用例。
+    dto['category'] = CATEGORY_KNOWLEDGE_GRAPH
     validate_graph_extract_request(dto)
     _validate_schema_id(dto.get('schemaId'), dto.get('operatorId'))
     # ⚠️ 在**建库之前**（避免校验失败时已创建知识库记录）
@@ -131,7 +136,7 @@ def update_graph(kb_id: str, files: list[UploadedFile], data_json: str,
     delete_files = parse_string_list(delete_files_json)
     local_files = parse_string_list(local_files_json)
 
-    validate_graph_extract_request(dto)
+    validate_graph_extract_request(dto, require_schema=False)
     # ⚠️ **没有** validateSchemaId（只有创建那条有）—— 少了会让「模板不存在」
     #    在这条路上差一个错误码
     row = kbase_store.get_kbase_row(kb_id)
@@ -144,6 +149,11 @@ def update_graph(kb_id: str, files: list[UploadedFile], data_json: str,
     # （同一句「知识库不是图谱类型」+ 同一个 problem code），别再加一条重复文案。
     if str(row.get('category')) != str(CATEGORY_KNOWLEDGE_GRAPH):
         raise KbApiError('graph.export.kbase.not.graph')
+    # 更新不从请求里取 schema，而是用库里那份。专业算子（声明了 ``schemaId``）
+    # 没有 schema 就调用会缺位置参数、异步 103 —— 在提交前就挡住。
+    if ('schemaId' in _operator_declared_args(dto.get('operatorId'))
+            and not _schema_obj(row)):
+        raise _invalid('graph.extract.schema.required')
 
     _ensure_task_capacity()
     kbase_v2_service.update_kbase(kb_id, _kbase_payload(dto), org_id, emp_no)
@@ -269,13 +279,91 @@ def _invalid(key: str, *args) -> KbApiError:
 # ----------------------------------------------------------------------
 
 
-def validate_graph_extract_request(dto: dict) -> None:
+def validate_graph_extract_request(dto: dict, require_schema: bool = True) -> None:
     """``validateGraphExtractRequest``：库里那条 ``validateKbId`` / ``validateRunningTask``
-    是**注释掉的**（两处 ``//``），别照着私有方法名去补。"""
+    是**注释掉的**（两处 ``//``），别照着私有方法名去补。
+
+    ``require_schema=False`` 只给「更新」用：更新不吃请求里的 ``schemaId``，
+    schema 由库里那一份提供（存在性在端点里单独校验）。
+    """
     _validate_kbase(dto)
     _validate_operator_id(dto.get('operatorId'))
+    _validate_operator_args(dto, require_schema=require_schema)
     _validate_embedding_model(dto.get('props'))
     _validate_kwargs(dto.get('kwargs'))
+
+
+def _operator_declared_args(operator_id) -> set[str]:
+    """算子自己声明的参数名（``operator_param`` 行）。
+
+    先取算子行再用它的**主键**查参数表 —— 与 ``operator_consumes_schema`` 同一口径。
+    不能拿请求里的 ``operatorId`` 直接当分组键：那只是「业务 id 恰好等于主键」的
+    现状，参数表接口按主键分组。
+
+    读不到（库抖动 / 单测环境没库）时返回空集 = **不额外拦截**：这条校验是
+    「把异步 103 提前成 4xx」的增强，不该因为参数表读失败而阻断正常抽图。
+    """
+    from operators.service import operator_service
+
+    try:
+        row = operator_service.get_operator_row(operator_id)
+        if row is None:
+            return set()
+        operator_pk = row.get('id')
+        grouped = operator_service.list_params_by_operator_ids([operator_pk])
+    except Exception:                                              # noqa: BLE001
+        log.warning('failed to read operator params for %s; '
+                    'skip required-arg check', operator_id, exc_info=True)
+        return set()
+    return {str(param.get('arg_name'))
+            for param in grouped.get(operator_pk) or []
+            if param.get('arg_name')}
+
+
+def _validate_operator_args(dto: dict, require_schema: bool) -> None:
+    """把算子运行期必填、但以前只在 202 之后才炸的参数提前到提交期。
+
+    两个内置算子都声明了 ``llm``；专业算子（-5）还声明了 ``schemaId``。
+    缺它们的症状正是「202 受理 → 103 算子执行异常」—— 库里留下一个失败的基座，
+    用户却拿不到「缺什么」的信息。
+    """
+    declared = _operator_declared_args(dto.get('operatorId'))
+    if 'llm' in declared:
+        llm = (dto.get('kwargs') or {}).get('llm')
+        if not str(llm or '').strip():
+            raise _invalid('graph.extract.llm.required')
+        _validate_llm(llm)
+        _validate_llm_endpoint(llm)
+    if require_schema and 'schemaId' in declared:
+        if not str(dto.get('schemaId') or '').strip():
+            raise _invalid('graph.extract.schema.required')
+
+
+def _validate_llm_endpoint(llm) -> None:
+    """提交期确认「这个模型名至少解析得到一个端点」。
+
+    以前不查：交付环境没配 ``MODEL_GATEWAY_URL`` / 也没在模型管理里登记时，
+    请求照样 202，算子在沙箱里对空地址重试二十分钟，最后只剩一句通用失败原因。
+    这里只做配置可解析性判断，不发网络请求。
+    """
+    from model import resolver
+
+    try:
+        endpoint = resolver.resolve('llm', str(llm), operation='chat',
+                                    thinking_profile='aux')
+    except Exception:                                              # noqa: BLE001
+        # 解析层本身承诺「永不抛错」，但这里仍是提交路径上的新增依赖：
+        # 注册表/思考预置异常时按「不可判定」放行，不能把原本能建的图变成 5xx。
+        log.warning('failed to resolve LLM endpoint for %r; skip check',
+                    llm, exc_info=True)
+        return
+    if endpoint.origin == 'registry' and endpoint.url:
+        return
+    if (os.environ.get('MODEL_GATEWAY_URL') or '').strip():
+        return
+    if (os.environ.get('GENERATION_GATEWAY_URL') or '').strip():
+        return
+    raise _invalid('graph.extract.llm.endpoint.unconfigured')
 
 
 def _validate_kbase(dto: dict) -> None:

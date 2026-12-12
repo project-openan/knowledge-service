@@ -66,6 +66,13 @@ def _build_default_service() -> ModelService:
     except Exception:
         # 播种失败不能挡住服务启动：注册表为空时解析层会回落到 .env
         log.warning('model registry seeding skipped', exc_info=True)
+    finally:
+        # 解析层缓存可能在本模块之前（其他域 router 的装配期）已经读过一次空注册表；
+        # 播种后不失效它，`/system/embedding-models` 会在 TTL 内继续返回空清单，
+        # 建图页的下拉就「看起来一个模型都没有」。
+        from model import resolver
+
+        resolver.invalidate()
     return ModelService(store)
 
 

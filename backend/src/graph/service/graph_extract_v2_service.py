@@ -36,6 +36,7 @@ entities/edges/schema，不产 ``document_chunk.jsonl``，所以抽图路径没�
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import uuid
 from typing import Optional
@@ -65,6 +66,15 @@ FAIL_REASON_STORE = ('入库失败：图实体或者边属性向量化入库异�
 # 只置 status=103 就 return，列表上只看得到“生成失败”却没有任何原因。
 FAIL_REASON_GENERATE = ('生成图谱失败：算子执行异常',
                         'Failed to generate the graph: Operator execution exception.')
+
+#: ``failReason`` 会回给能看该库的用户；算子异常里常见的内部地址/路径/凭据
+#: 必须在落库前脱敏，完整堆栈仍留在日志（``log.exception``）。
+_FAIL_REASON_URL = re.compile(r'https?://\S+')
+_FAIL_REASON_PATH = re.compile(
+    r'(?<![\w])/(?:data|tmp|app|var|home|root|etc|usr|opt|srv|mnt)/\S*')
+_FAIL_REASON_SECRET = re.compile(
+    r'(?i)\b(api[_-]?key|authorization|bearer|token)\b\s*[:=]\s*\S+')
+_FAIL_REASON_TOKEN = re.compile(r'\bsk-[A-Za-z0-9_\-]{4,}')
 
 
 def submit_extract(task_id: str, payload: dict) -> None:
@@ -101,12 +111,22 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
         graph_extract_store.update_task_status(
             task_id, graph_extract_store.STATUS_RUNNING, 30)
 
+        # 更新请求可以不带 ``schemaId``（schema 用的是库里的那份，见
+        # ``create_update_task``）。以前只读 ``dto``，专业算子的更新会因此**不注入
+        # ``schema`` 位置参数** → 沙箱里 TypeError → 103。这里用缓存 id 兜底，
+        # 同时把 ``dto`` 补齐，供后面的 ``_resolve_schema`` 使用。
+        schema_id = dto.get('schemaId')
+        if (not schema_id or str(schema_id) == graph_extract_api.NO_SCHEMA_ID) \
+                and cache_schema_id:
+            schema_id = cache_schema_id
+            dto['schemaId'] = schema_id
+
         # ``schemaObj`` 注入 args —— **只给专业算子**：通用算子（-6）的
         # ``graph_extract`` 签名里没有 ``schema`` 形参，塞了直接 TypeError。
         # 不能只判 schemaObj / schemaId（「带 schemaId ⟺ 专业算子」的假设不成立），
         # 还要按算子维度判断，见 ``graph_extract_api.operator_consumes_schema``。
         args = list(dto.get('args') or [])
-        schema_id = dto.get('schemaId')
+        schema_obj = graph_extract_api.normalize_operator_schema(schema_obj)
         if (schema_obj is not None and schema_id and str(schema_id).strip()
                 and graph_extract_api.operator_consumes_schema(dto.get('operatorId'))):
             args.append({'argName': 'schema', 'argType': 'object',
@@ -135,7 +155,13 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
             graph_extract_store.update_task_status(
                 task_id, graph_extract_store.STATUS_FAIL, 0, str(error))
             kbase_store.update_process(kb_id, STATUS_GENERATING_FAIL, 100)
-            kbase_store.update_fail_reason(kb_id, *FAIL_REASON_GENERATE)
+            # 通用文案会把真实原因（缺 schema / 缺 llm / 端点不可达）吞掉，
+            # 只剩「算子执行异常」；把算子抛上来的细节一并落库。
+            detail = _failure_detail(error)
+            kbase_store.update_fail_reason(
+                kb_id,
+                f'{FAIL_REASON_GENERATE[0]}（{detail}）',
+                f'{FAIL_REASON_GENERATE[1]} ({detail})')
             return
 
         cancellation.raise_if_cancelled()
@@ -191,6 +217,21 @@ def _run(task_id: str, tmp_dir: str, dto: dict, schema_obj: Optional[dict],
     finally:
         if tmp_dir:
             shutil.rmtree(os.path.dirname(tmp_dir), ignore_errors=True)
+
+
+def _failure_detail(error, limit: int = 300) -> str:
+    """落 ``failReason`` 的算子错误摘要：保留真实原因，脱敏并限制长度。
+
+    ``failReason`` 是用户可见字段。算子/沙箱异常常带网关地址、临时目录绝对路径，
+    甚至 URL 里的凭据；这些只该进日志。稳定文案（如「未提取到任何与 schema
+    相关的有效实体」）不含上述形态，会原样保留。
+    """
+    text = str(error).strip() or error.__class__.__name__
+    text = _FAIL_REASON_URL.sub('<endpoint>', text)
+    text = _FAIL_REASON_SECRET.sub(r'\1=<redacted>', text)
+    text = _FAIL_REASON_TOKEN.sub('<redacted>', text)
+    text = _FAIL_REASON_PATH.sub('<path>', text)
+    return text[:limit]
 
 
 def _call_operator(dto: dict, tmp_dir: str, schema_id) -> list[dict]:

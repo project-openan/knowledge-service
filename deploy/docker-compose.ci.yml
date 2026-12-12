@@ -1,0 +1,32 @@
+# CI/本地验收用的 Compose 叠加层：不接真实模型，用确定性 mock 网关跑通图谱域。
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.ci.yml \
+#     up -d --build --wait
+#   python backend/tests/compose_smoke.py
+#
+# 只覆盖 backend 的环境变量并多加一个 mock 服务；生产部署不要带这个文件。
+name: openan-knowledge-service
+
+services:
+  mock-model-gateway:
+    image: python:3.11.18-slim
+    command: ["python3", "/app/mock_model_gateway.py"]
+    volumes:
+      - ../backend/tests/mock_model_gateway.py:/app/mock_model_gateway.py:ro
+    restart: unless-stopped
+
+  backend:
+    depends_on:
+      mock-model-gateway:
+        condition: service_started
+    environment:
+      # 交付环境的常见形态：只配 GENERATION_GATEWAY_URL，MODEL_GATEWAY_URL 为空。
+      # 这样抽图必须走「父进程解析端点 → llmConfig 下发」这条新分支；
+      # embeddings 由 smoke 通过模型管理接口登记（source=user）后使用 mock。
+      MODEL_GATEWAY_URL: ""
+      MODEL_GATEWAY_EMBEDDINGS_PATH: /embeddings
+      MODEL_GATEWAY_API_KEY: ""
+      GENERATION_GATEWAY_URL: http://mock-model-gateway:8000/v1
+      GENERATION_API_KEY: ""
+      # 让 startup 的 LLM 播种有内容（同时验证播种链路）。
+      RKB_FLOW_LLM_MODELS: deepseek-chat=DeepSeek Chat

@@ -39,6 +39,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import uuid
@@ -142,21 +143,38 @@ def is_system_generated_schema_id(schema_id, operator_id) -> bool:
     return not operator_consumes_schema(operator_id)
 
 
+def _operator_gateway_configured() -> bool:
+    """算子默认聊天网关（``MODEL_GATEWAY_URL``）是否真的配了。
+
+    compose 会把未设置的变量注入成**空串**；``operator_client`` 用
+    ``os.environ.get(...)`` 读它，空串不会回落到默认地址，而是拼出
+    ``/v1/chat/completions`` 这种无 scheme 的地址。所以这里用「去空白后非空」
+    判断，不能只看变量存在。
+    """
+    return bool((os.environ.get('MODEL_GATEWAY_URL') or '').strip())
+
+
 def _llm_endpoint_config(dto: dict):
-    """把「模型管理页新增的 LLM」解析成算子可用的端点描述（``llmConfig``）。
+    """把 LLM 端点解析成算子可用的端点描述（``llmConfig``）。
 
     为什么要下发而不是让算子自己查：算子在沙箱子进程里跑，环境变量按白名单收敛，
     **数据库凭据被显式剔除**（``ingestion/utility/sandbox_runtime.py`` 的
     ``_DENY_PREFIXES``），子进程连不上注册表。父进程解析、经算子 ``kwargs`` 下发
     是唯一不破那条边界的通道。
 
-    为什么只认 ``source='user'``：抽图这条链路刻意钉在 ``MODEL_GATEWAY_URL``
-    （见 ``model/operator_client.py`` 的模块注释 —— 改用默认 LLM 的生成端点会让
-    同一篇文档从 7.5s 变成 >8 分钟）。``.env`` 播种的行（``source='env'``）保持
-    那条既有行为、**不下发**；用户在模型管理页新增的端点没有 ``.env`` 落点，
-    不接注册表就永远用不了 —— 例如新增 ``deepseek-chat-1``
-    （``api_model=deepseek-chat``，独立 base_url）后建图，算子把**注册名**当
-    模型名打到 llm 网关，404 重试 10 分钟后只落一句「生成失败」。
+    下发条件（两者满足其一）：
+
+    * ``source='user'``：模型管理页新增的端点没有 ``.env`` 落点，不下发就永远用不了
+      —— 例如新增 ``deepseek-chat-1``（``api_model=deepseek-chat``，独立 base_url）
+      后建图，算子会把**注册名**当模型名打到 llm 网关，404 重试后只落一句失败；
+    * **``MODEL_GATEWAY_URL`` 没配**：此时算子自己的默认网关不可用（空串会拼出
+      无 scheme 地址）。不能再死守「``.env`` 播种的行不下发」：交付环境常常只配
+      ``GENERATION_GATEWAY_URL``（模型清单/注册表的单一来源），不下发就会 202 之后
+      在沙箱里重试到 103。
+
+    ``MODEL_GATEWAY_URL`` 配了时，``source='env'`` 的行仍然**不下发** ——
+    这条链路刻意钉在原网关（见 ``model/operator_client.py`` 的模块注释：改用生成
+    端点会让同一篇文档从 7.5s 变成 >8 分钟），别在这里「统一」掉。
     """
     name = str((dto.get('kwargs') or {}).get('llm') or '').strip()
     if not name:
@@ -167,7 +185,11 @@ def _llm_endpoint_config(dto: dict):
     # ``aux``：抽图是逐 chunk 的辅助调用，思考片段按「关闭/最低档」解析。
     endpoint = model_resolver.resolve('llm', name, operation='chat',
                                       thinking_profile='aux')
-    if endpoint.origin != 'registry' or endpoint.source != 'user':
+    if not _operator_gateway_configured():
+        pass_through = endpoint.origin in ('registry', 'env')
+    else:
+        pass_through = endpoint.origin == 'registry' and endpoint.source == 'user'
+    if not pass_through or not endpoint.url:
         return None
 
     config = {'url': endpoint.url, 'model': endpoint.api_model}
@@ -181,6 +203,44 @@ def _llm_endpoint_config(dto: dict):
     log.info('graph extract resolves llm %s from registry: %s (model=%s)',
              name, endpoint.url, endpoint.api_model)
     return config
+
+
+def normalize_operator_schema(schema_obj):
+    """补齐专业算子 schema 里**文档标为可选**的字段。
+
+    ``GraphSchema字段约束说明`` 明确 ``is_embedding`` / ``is_index`` / ``direction``
+    可选；专业算子的 pydantic 模型却把它们当必填，缺一个（或为 ``null``）就抛
+    ``entity_schema_properties_exception`` → 异步 103。``to_schema_obj`` 会把缺席
+    字段写成 ``None``，所以「key 存在」不够，``None`` 也要补默认值。
+
+    这里返回**深拷贝**，不改调用方对象。**两个注入点都要用**：``_run`` 注入一份、
+    ``call_operator`` 从库里又读一份（后者会覆盖前者），漏一处都白补。
+    """
+    if not isinstance(schema_obj, dict):
+        return schema_obj
+
+    def fill(target: dict, key: str, value) -> None:
+        if key not in target or target[key] is None:
+            target[key] = value
+
+    normalized = copy.deepcopy(schema_obj)
+    for entity in normalized.get('entities') or []:
+        if not isinstance(entity, dict):
+            continue
+        for prop in entity.get('properties') or []:
+            if isinstance(prop, dict):
+                fill(prop, 'is_primary', False)
+                fill(prop, 'is_embedding', False)
+                fill(prop, 'is_index', False)
+    for edge in normalized.get('edges') or []:
+        if not isinstance(edge, dict):
+            continue
+        fill(edge, 'direction', 'one-way')
+        for prop in edge.get('properties') or []:
+            if isinstance(prop, dict):
+                fill(prop, 'is_embedding', False)
+                fill(prop, 'is_index', False)
+    return normalized
 
 
 def call_operator(dto: dict, operator_id, python_path: str, disk_file_key: str,
@@ -205,7 +265,7 @@ def call_operator(dto: dict, operator_id, python_path: str, disk_file_key: str,
         from graph.repository import graph_schema_store
 
         row = graph_schema_store.get_schema_by_id(schema_id)
-        obj = graph_common.schema_obj(row) if row else None
+        obj = normalize_operator_schema(graph_common.schema_obj(row) if row else None)
         if obj:
             args.append({'argName': 'schema', 'argType': 'object', 'defaultValue': obj})
 

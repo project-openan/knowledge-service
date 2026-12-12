@@ -453,6 +453,65 @@ def test_v2_delete_graph_path_order(env, monkeypatch):
     assert ('remove', 'g1') in env.registry
 
 
+def test_is_graph_kbase_recognizes_legacy_mis_categorized_rows():
+    assert v2.is_graph_kbase({'category': 10})
+    assert v2.is_graph_kbase({'category': 1, 'operator_id': -5,
+                              'schema_id': 'None'})
+    assert v2.is_graph_kbase({'category': 1, 'table_name': 'graph_x'})
+    assert v2.is_graph_kbase({'category': 1, 'es_index_name': 'graph_x'})
+    assert not v2.is_graph_kbase({'category': 1, 'table_name': 'doc_x_vector'})
+    # 只有 operator_id 不够：不能凭一个可能被别的路径写入的列绕过非空保护
+    assert not v2.is_graph_kbase({'category': 1, 'operator_id': -5})
+    assert not v2.is_graph_kbase(None)
+
+
+def test_v2_delete_legacy_graph_row_drops_document_tables(env, monkeypatch):
+    """误建行建的是 doc_ 表；图谱删除链要把它们一并清掉，不能留孤儿表。"""
+    from infrastructure.db import ddl as ddl_module
+
+    env.kbase_row = {'kbase_id': 'g2', 'id': 6, 'category': 1,
+                     'operator_id': -5, 'schema_id': 'None',
+                     'table_name': 'doc_g2_vector'}
+    monkeypatch.setattr(v2, 'delete_directories_of_kbase',
+                        lambda kbase_id: env.graph_calls.append(('dirs', kbase_id)))
+    monkeypatch.setattr(v2.graph_lifecycle, 'delete_import_and_extract_tasks',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(v2.graph_lifecycle, 'delete_graph_database',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(v2.graph_lifecycle, 'drop_chunk_and_vector_tables',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(ddl_module, 'drop_table',
+                        lambda table: env.dropped.append(table))
+
+    v2.delete_kbase('g2', 'admin')
+
+    assert env.dropped == ['doc_g2_vector', 'doc_g2_chunk']
+    assert env.deleted_rows == ['g2']
+
+
+def test_v2_delete_legacy_graph_row_skips_unexpected_table(env, monkeypatch):
+    """``table_name`` 来自库行，不能变成任意表的 drop 入口。"""
+    from infrastructure.db import ddl as ddl_module
+
+    env.kbase_row = {'kbase_id': 'g3', 'id': 7, 'category': 1,
+                     'operator_id': -5, 'schema_id': 'None',
+                     'table_name': 'someone_elses_table'}
+    monkeypatch.setattr(v2, 'delete_directories_of_kbase', lambda kbase_id: None)
+    monkeypatch.setattr(v2.graph_lifecycle, 'delete_import_and_extract_tasks',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(v2.graph_lifecycle, 'delete_graph_database',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(v2.graph_lifecycle, 'drop_chunk_and_vector_tables',
+                        lambda kbase_id: None)
+    monkeypatch.setattr(ddl_module, 'drop_table',
+                        lambda table: env.dropped.append(table))
+
+    v2.delete_kbase('g3', 'admin')
+
+    assert env.dropped == []
+    assert env.deleted_rows == ['g3']
+
+
 def test_v2_delete_document_path(env, monkeypatch):
     from infrastructure.db import ddl as ddl_module
 

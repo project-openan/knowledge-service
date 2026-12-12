@@ -74,10 +74,20 @@ def build_router() -> APIRouter:
         normalized = (kind or 'document').strip().lower()
         is_graph = normalized in ('graph', 'knowledge_graph', 'knowledge-graph', '10')
         service = kbase_v2_service if is_graph else kbase_write_service
+
+        def create(payload):
+            # ``?type=graph`` 是创建图谱库的**路由级**语义；body 里的 category
+            # 不是权威来源。以前原样透传，调用方漏传 category 就会建出
+            # 「graph 表名 + 文档类别」的混合行：图谱页看不到，删库走文档分支
+            # 又被「库内仍有文件」挡成 409。
+            if is_graph:
+                payload = {**payload,
+                           'category': kbase_v2_service.CATEGORY_KNOWLEDGE_GRAPH}
+            return service.create_kbase(
+                payload, current_user(request), org_id(request), language(request))
+
         return await dispatch(
-            request,
-            lambda payload: service.create_kbase(
-                payload, current_user(request), org_id(request), language(request)),
+            request, create,
             with_body=True, body_required=True, ok_status=201,
             location=lambda result: (
                 f'{KBASE_PREFIX}/knowledge-bases/{result.get("id")}'

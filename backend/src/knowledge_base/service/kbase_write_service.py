@@ -240,11 +240,13 @@ def delete_kbase(kbase_id: str, emp_no: str = '') -> None:
     if row is None:
         raise KbApiError('kbase.not.exist')
 
-    if str(row.get('category')) == str(CATEGORY_KNOWLEDGE_GRAPH):
-        # 延迟 import：kbase_v2_service 在模块顶层 import 本模块，顶层反向 import
-        # 会形成循环。
-        from knowledge_base.service import kbase_v2_service
+    # 延迟 import：kbase_v2_service 在模块顶层 import 本模块，顶层反向 import
+    # 会形成循环。
+    from knowledge_base.service import kbase_v2_service
 
+    # ``is_graph_kbase`` 也认历史误建行（category=1 + operator_id / graph_ 表名），
+    # 否则它们会落到下面的「有文件就 409」分支，而控制台没有先删文档的顺序。
+    if kbase_v2_service.is_graph_kbase(row):
         kbase_v2_service.delete_kbase(kbase_id, emp_no)
         return
 

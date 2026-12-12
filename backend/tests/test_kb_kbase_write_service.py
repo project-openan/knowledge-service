@@ -318,6 +318,28 @@ def test_delete_kbase_delegates_graph_category_to_v2(write_env, monkeypatch):
     assert delegated == [('g1', 'admin')]
 
 
+def test_delete_kbase_delegates_legacy_graph_row_to_v2(write_env, monkeypatch):
+    """历史误建行：category=1 但带 operator_id（抽图链路写过的标记）。
+
+    它必须按图谱库级联删除，而不是落到「有文件就 409」的文档分支。
+    """
+    monkeypatch.setattr(
+        ws.kbase_store, 'select_kbase_by_id',
+        lambda _: {'kbase_id': 'g2', 'category': 1, 'id': 6,
+                   'operator_id': -5, 'schema_id': 'None',
+                   'table_name': 'doc_g2_vector'})
+    monkeypatch.setattr(ws.kbase_store, 'count_files', lambda _: 3)
+    delegated = []
+
+    from knowledge_base.service import kbase_v2_service
+    monkeypatch.setattr(kbase_v2_service, 'delete_kbase',
+                        lambda kbase_id, emp_no: delegated.append((kbase_id, emp_no)))
+
+    ws.delete_kbase('g2', 'admin')
+
+    assert delegated == [('g2', 'admin')]
+
+
 def test_delete_kbase_rejects_non_empty_kbase(write_env, monkeypatch):
     monkeypatch.setattr(ws.kbase_store, 'select_kbase_by_id',
                         lambda _: {'kbase_id': 'kb1', 'category': 1, 'id': 5,

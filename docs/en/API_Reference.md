@@ -360,7 +360,8 @@ Health and deployment metadata. `GET /health` requires no authentication.
   | Status Code | Description |
   | --- | --- |
   | `202` | Extraction accepted |
-  | `400` | Invalid request or missing schema |
+  | `400` | Invalid request body |
+  | `422` | Validation failed, e.g. missing graph schema / LLM / usable model endpoint |
   | `404` | Knowledge base or schema not found |
 
 ## Retrieval API
