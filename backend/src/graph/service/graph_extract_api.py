@@ -236,6 +236,7 @@ def normalize_operator_schema(schema_obj):
         if not isinstance(edge, dict):
             continue
         fill(edge, 'direction', 'one-way')
+        fill(edge, 'properties', [])
         for prop in edge.get('properties') or []:
             if isinstance(prop, dict):
                 fill(prop, 'is_embedding', False)

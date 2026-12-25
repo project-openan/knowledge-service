@@ -20,7 +20,11 @@ class GraphChecker:
         """
         self.schema = schema
         self.entity_definitions = {}
+        # edge_type -> 定义（同一类型有多个定义时保留第一个，仅作兼容）
         self.edge_definitions = {}
+        # (edge_type, source_entity, target_entity) -> 定义；同一边类型可连接不同实体对
+        self.edge_definitions_by_endpoints = {}
+        self._edge_definitions_by_type = {}
 
         # 解析实体定义
         if 'entities' in schema:
@@ -34,7 +38,32 @@ class GraphChecker:
             for edge in schema['edges']:
                 edge_type = edge.get('edge_type')
                 if edge_type:
-                    self.edge_definitions[edge_type] = edge
+                    if edge.get('properties') is None:
+                        edge = {**edge, 'properties': []}
+                    self.edge_definitions.setdefault(edge_type, edge)
+                    self._edge_definitions_by_type.setdefault(edge_type, []).append(edge)
+                    key = (edge_type, edge.get('source_entity'), edge.get('target_entity'))
+                    self.edge_definitions_by_endpoints.setdefault(key, edge)
+
+    @staticmethod
+    def entity_type_of(entity_id: Any) -> Optional[str]:
+        """实体 ID 形如 ``{entity_type}_{序号}``，返回其中的实体类型。"""
+        if not isinstance(entity_id, str) or '_' not in entity_id:
+            return None
+        return entity_id.rsplit('_', 1)[0]
+
+    def find_edge_definition(self, edge_type: str, source_entity: Optional[str] = None,
+                             target_entity: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """按 (边类型, 源实体类型, 目标实体类型) 查找边定义。
+
+        schema 允许同一边类型在不同实体对之间有不同定义（例如两个 ``Contain``），
+        只按边类型查会拿错属性定义。端点未知或不匹配时，仅当该类型只有一个定义才回退到它。
+        """
+        exact = self.edge_definitions_by_endpoints.get((edge_type, source_entity, target_entity))
+        if exact is not None:
+            return exact
+        candidates = self._edge_definitions_by_type.get(edge_type, [])
+        return candidates[0] if len(candidates) == 1 else None
 
     def _validate_non_empty_string(self, value: Any, field_name: str) -> Optional[str]:
         if value is None:
@@ -255,7 +284,15 @@ class GraphChecker:
         if edge_type not in self.edge_definitions:
             return None, f"Edge type '{edge_type}' is not defined in schema"
 
-        return self.edge_definitions[edge_type], None
+        edge_def = self.find_edge_definition(
+            edge_type,
+            self.entity_type_of(edge_data.get('source_id')),
+            self.entity_type_of(edge_data.get('target_id')),
+        )
+        if edge_def is None:
+            return None, (f"Edge type '{edge_type}' is not defined in schema between "
+                          f"'{edge_data.get('source_id')}' and '{edge_data.get('target_id')}'")
+        return edge_def, None
 
     def _validate_edge_id(self, edge_data: Dict[str, Any], edge_type: str) -> Optional[str]:
         if 'edge_id' not in edge_data:

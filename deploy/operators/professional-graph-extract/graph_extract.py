@@ -392,12 +392,14 @@ class SchemaParser(ABC):
             logging.info(self.p("Validating edge schema"))
             edges = []
             for edge_data in self.schema["edges"]:
+                if isinstance(edge_data, dict) and edge_data.get("properties") is None:
+                    edge_data = {**edge_data, "properties": []}  # 文档中边属性可选
                 try:
                     edge_schema = Edge(**edge_data)
                 except Exception as e:
                     logging.error(self.p(f"Failed to parse edge schema, error: {e}, edge_data: {edge_data}"))
                     raise GraphException("edge_schema_parse_exception")
-                edge_properties = edge_data.get("properties", [])
+                edge_properties = edge_data.get("properties") or []
                 if not edge_properties:
                     edges.append(edge_schema)
                     continue
@@ -484,7 +486,7 @@ class LGraphOperator(BaseOperator, ABC):
         for edge in self.schema["edges"]:
             edge_type = edge["edge_type"]
             self.id_counter[edge_type] = 1
-            for property in edge["properties"]:
+            for property in edge.get("properties") or []:
                 if property.get("is_embedding", False):
                     if edge_type not in self.embedding_type_name_dict:
                         self.embedding_type_name_dict[edge_type] = []
@@ -504,9 +506,10 @@ class LGraphOperator(BaseOperator, ABC):
                 self.entities_schema[entity['entity_type']] = proerties_name_type_dict
             for edge in self.schema['edges']:
                 proerties_name_type_dict = {}
-                for property in edge['properties']:
+                for property in edge.get('properties') or []:
                     proerties_name_type_dict[property['name']] = property['type'].lower()
-                self.edges_schema[edge['edge_type']] = proerties_name_type_dict
+                # 同一边类型可有多个定义（不同实体对）：合并属性名，仅用于"该类型是否有属性"的判断
+                self.edges_schema.setdefault(edge['edge_type'], {}).update(proerties_name_type_dict)
         except Exception as e:
             logging.error(self.p(f"Failed to get schema content, schema: {self.schema}, error: {e}"))
             raise GraphException("get_schema_exception")
@@ -671,7 +674,12 @@ class LGraphOperator(BaseOperator, ABC):
                     continue
 
             # 使用 GraphChecker 校验并修复边属性
-            edge_def = self.graph_checker.edge_definitions.get(edge_type)
+            # 同一边类型可在不同实体对之间有不同定义，按端点实体类型取定义
+            edge_def = self.graph_checker.find_edge_definition(
+                edge_type,
+                GraphChecker.entity_type_of(edge.get("source_id")),
+                GraphChecker.entity_type_of(edge.get("target_id")),
+            )
             if not edge_def:
                 logging.warning(self.p(f"Edge type '{edge_type}' not found in GraphChecker"))
                 continue
