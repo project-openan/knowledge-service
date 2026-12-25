@@ -133,6 +133,22 @@ def insert_schema(schema_id: Optional[str], schema_name: str, schema_desc: str,
                  created_by, status))
 
 
+def insert_schemas(records: list[dict], created_by: Optional[str], status: int = 0) -> None:
+    """在**同一事务**里插入多行模板（``schema_id``/``schema_name``/``schema_desc``/``schema_obj``）。
+
+    任一行失败（例如唯一约束冲突）整批回滚，供 ``POST /import`` 的「一个文件失败全批回滚」使用。
+    """
+    with connection() as conn:
+        with conn.cursor() as cursor:
+            for record in records:
+                cursor.execute(
+                    'INSERT INTO graph_schema (schema_id, schema_obj, schema_name, schema_desc, '
+                    'created_by, status) '
+                    'VALUES (%s, %s::jsonb, %s, %s, %s, %s)',
+                    (record['schema_id'], _dump_schema_obj(record['schema_obj']),
+                     record['schema_name'], record['schema_desc'], created_by, status))
+
+
 def delete_schema_by_id(schema_id: str) -> int:
     """**物理删除**。"""
     with connection() as conn:

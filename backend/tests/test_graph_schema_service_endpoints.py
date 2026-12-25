@@ -54,6 +54,9 @@ def schema_store(monkeypatch):
                             for row in state['rows'].values()))
     monkeypatch.setattr(store, 'insert_schema',
                         lambda **kwargs: state['inserted'].append(kwargs))
+    monkeypatch.setattr(store, 'insert_schemas',
+                        lambda records, created_by: state['inserted'].extend(
+                            {**record, 'created_by': created_by} for record in records))
     monkeypatch.setattr(store, 'update_schema',
                         lambda **kwargs: state['updated'].append(kwargs) or 1)
     monkeypatch.setattr(store, 'delete_schema_by_id',

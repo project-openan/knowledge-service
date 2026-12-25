@@ -35,6 +35,7 @@ import json
 import re
 import uuid
 import zipfile
+import zlib
 from typing import Optional
 
 from shared.errors.api import KbApiError, KbServerError
@@ -85,6 +86,12 @@ EDGE_PROPERTY_KEYS = ('name', 'type', 'desc', 'is_embedding', 'is_index')
 # ----------------------------------------------------------------------
 
 
+def _require_list_of_dicts(value: object, code: str, *args: object) -> None:
+    """JSON 里本应是对象数组的字段类型不对时抛业务错误码，而不是让 ``.get`` 抛 500。"""
+    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+        raise KbApiError(code, *args)
+
+
 def validate_graph_schema_obj(schema: dict) -> None:
     """``validateGraphSchemaObj``：名字 → 描述 → 实体 → 边。"""
     validate_schema_name(schema.get('schema_name'))
@@ -94,12 +101,12 @@ def validate_graph_schema_obj(schema: dict) -> None:
 
 
 def validate_schema_name(name: Optional[str]) -> None:
-    if name is None:
+    if name is None or not isinstance(name, str):
         raise KbApiError('RetCode.graph.schema.name.invalid.chars')
     length = len(name)
     if length < 1 or length > SCHEMA_NAME_MAX:
         raise KbApiError('RetCode.graph.schema.name.invalid.length', length, 1, SCHEMA_NAME_MAX)
-    if not SCHEMA_NAME_PATTERN.match(name):
+    if not SCHEMA_NAME_PATTERN.fullmatch(name):
         raise KbApiError('RetCode.graph.schema.name.invalid.chars')
 
 
@@ -107,6 +114,8 @@ def validate_desc(desc: Optional[str]) -> None:
     """实体/边/模板的描述共用这一条。"""
     if desc is None:
         raise KbApiError('RetCode.graph.schema.desc.null')
+    if not isinstance(desc, str):
+        raise KbApiError('RetCode.graph.schema.desc.invalid.chars')
     length = len(desc)
     if length < 1 or length > DESC_MAX:
         raise KbApiError('RetCode.graph.schema.desc.invalid.length', length, 1, DESC_MAX)
@@ -122,11 +131,13 @@ def validate_class_type(class_type: Optional[str]) -> None:
     """
     if class_type is None:
         raise KbApiError('RetCode.graph.schema.entity_type.null')
+    if not isinstance(class_type, str):
+        raise KbApiError('RetCode.graph.schema.entity_type.invalid.chars_or_start', class_type)
     length = len(class_type)
     if length < 1 or length > CLASS_TYPE_MAX:
         raise KbApiError('RetCode.graph.schema.entity_type.invalid.length',
                          length, 1, CLASS_TYPE_MAX)
-    if not CLASS_TYPE_PATTERN.match(class_type):
+    if not CLASS_TYPE_PATTERN.fullmatch(class_type):
         raise KbApiError('RetCode.graph.schema.entity_type.invalid.chars_or_start', class_type)
     if class_type.upper() in SQL_RESERVED_KEYWORDS:
         raise KbApiError('RetCode.graph.schema.entity_type.reserved', class_type)
@@ -136,10 +147,12 @@ def validate_property_name(name: Optional[str], null_key: str, reserved_key: str
                            length_key: str, chars_key: str) -> None:
     if name is None:
         raise KbApiError(null_key)
+    if not isinstance(name, str):
+        raise KbApiError(chars_key)
     length = len(name)
     if length < 1 or length > PROPERTY_NAME_MAX:
         raise KbApiError(length_key, length, 1, PROPERTY_NAME_MAX)
-    if not PROPERTY_NAME_PATTERN.match(name):
+    if not PROPERTY_NAME_PATTERN.fullmatch(name):
         raise KbApiError(chars_key)
     if name.upper() in SQL_RESERVED_KEYWORDS:
         raise KbApiError(reserved_key, name)
@@ -148,17 +161,20 @@ def validate_property_name(name: Optional[str], null_key: str, reserved_key: str
 def validate_property_type(prop_type: Optional[str]) -> None:
     if prop_type is None:
         raise KbApiError('RetCode.graph.schema.entity.property.type.null')
-    if prop_type not in PROPERTY_TYPES:
+    if not isinstance(prop_type, str) or prop_type not in PROPERTY_TYPES:
         raise KbApiError('RetCode.graph.schema.entity.property.type.invalid', prop_type)
 
 
 def validate_schema_entities(entities: Optional[list]) -> None:
     if not entities:
         raise KbApiError('RetCode.graph.schema.entities.not.empty')
+    _require_list_of_dicts(entities, 'RetCode.graph.schema.entities.not.empty')
 
     seen: set[str] = set()
     for entity in entities:
         entity_type = entity.get('entity_type')
+        if not isinstance(entity_type, str):
+            validate_class_type(entity_type)
         if entity_type in seen:
             raise KbApiError('RetCode.graph.schema.entities.duplicate.entity_type', entity_type)
         seen.add(entity_type)
@@ -173,10 +189,13 @@ def validate_schema_entities(entities: Optional[list]) -> None:
 def validate_entity_properties(properties: Optional[list], entity_type: Optional[str]) -> None:
     if not properties:
         raise KbApiError('RetCode.graph.schema.entity.property.not.empty', entity_type)
+    _require_list_of_dicts(properties, 'RetCode.graph.schema.entity.property.not.empty', entity_type)
 
     seen: set[str] = set()
     for prop in properties:
         name = prop.get('name')
+        if name is not None and not isinstance(name, str):
+            raise KbApiError('RetCode.graph.schema.entity.property.name.invalid.chars_or_start')
         if name in seen:
             raise KbApiError('RetCode.graph.schema.entity.property.duplicate.name', name, entity_type)
         seen.add(name)
@@ -205,6 +224,7 @@ def validate_schema_edges(edges: Optional[list], entities: Optional[list]) -> No
     if edges is None:
         raise KbServerError('edges is null')
 
+    _require_list_of_dicts(edges, 'RetCode.graph.schema.edge.entity.not.found', None, None)
     entity_types = [entity.get('entity_type') for entity in (entities or [])]
     seen: set[str] = set()
     for edge in edges:
@@ -230,10 +250,13 @@ def validate_edge_properties(properties: Optional[list], edge_type: Optional[str
     """
     if not properties:
         return
+    _require_list_of_dicts(properties, 'RetCode.graph.schema.entity.property.not.empty', edge_type)
 
     seen: set[str] = set()
     for prop in properties:
         name = prop.get('name')
+        if name is not None and not isinstance(name, str):
+            raise KbApiError('RetCode.graph.schema.entity.property.name.invalid.chars_or_start')
         if name in seen:
             raise KbApiError('RetCode.graph.schema.edge.property.duplicate.name', name, edge_type)
         seen.add(name)
@@ -513,6 +536,7 @@ def import_schema(filename: str, content: bytes, emp_no: Optional[str],
         raise KbApiError('RetCode.file.size.limit.check', MAX_ZIP_FILE_SIZE_OF_MB)
 
     success_ids: dict[str, str] = {}
+    records: list[dict] = []
     total_size = 0
     try:
         archive = zipfile.ZipFile(io.BytesIO(content))
@@ -528,10 +552,21 @@ def import_schema(filename: str, content: bytes, emp_no: Optional[str],
                 continue
             if not _decode_entry_name(info).endswith('.json'):
                 continue
-            _import_one_entry(archive.read(info), filename, emp_no, org_id, success_ids)
+            try:
+                raw = archive.read(info)
+            except (RuntimeError, NotImplementedError, zlib.error, zipfile.BadZipFile,
+                    EOFError) as error:
+                # 加密条目（RuntimeError）、不支持的压缩方式、损坏的 deflate 数据 / CRC
+                raise KbApiError('RetCode.graph.schema.import.failed', filename) from error
+            records.append(_prepare_entry(raw, filename, records))
 
-    if not success_ids:
+    if not records:
         raise KbApiError('RetCode.graph.schema.import.no.valid.structure')
+
+    # 全部条目校验、查重通过后才落库，并在同一事务里插入：一个失败全批回滚。
+    graph_schema_store.insert_schemas(records, created_by=emp_no)
+    for record in records:
+        success_ids[record['schema_name']] = record['schema_id']
 
     return {
         'successCount': len(success_ids),
@@ -556,9 +591,11 @@ def _decode_entry_name(info: zipfile.ZipInfo) -> str:
         return info.filename
 
 
-def _import_one_entry(raw: bytes, filename: str, emp_no: Optional[str],
-                      org_id: Optional[str], success_ids: dict) -> None:
-    """``processEachSchemaEntry``：解析 → 校验 → 查重 → 落库。"""
+def _prepare_entry(raw: bytes, filename: str, pending: list[dict]) -> dict:
+    """``processEachSchemaEntry``：解析 → 校验 → 查重，返回待插入的行（不落库）。
+
+    查重同时覆盖库里已有的模板和同一个包里排在前面的条目。
+    """
     try:
         parsed = json.loads(raw.decode('utf-8'))
     except (ValueError, UnicodeDecodeError) as error:
@@ -577,14 +614,9 @@ def _import_one_entry(raw: bytes, filename: str, emp_no: Optional[str],
     schema_obj['schema_id'] = schema_id
     schema_obj['schema_name'] = schema_name
 
-    if graph_schema_store.is_schema_exist(schema_id, schema_name):
+    in_batch = any(r['schema_id'] == schema_id or r['schema_name'] == schema_name for r in pending)
+    if in_batch or graph_schema_store.is_schema_exist(schema_id, schema_name):
         raise KbApiError('RetCode.graph.schema.import.duplicate', schema_name, schema_id)
 
-    graph_schema_store.insert_schema(
-        schema_id=schema_id,
-        schema_name=schema_name,
-        schema_desc=schema_desc,
-        schema_obj=schema_obj,
-        created_by=emp_no,
-    )
-    success_ids[schema_name] = schema_id
+    return {'schema_id': schema_id, 'schema_name': schema_name,
+            'schema_desc': schema_desc, 'schema_obj': schema_obj}

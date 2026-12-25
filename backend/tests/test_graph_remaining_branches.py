@@ -305,7 +305,7 @@ def test_import_schema_skips_directory_entries_and_sizes(monkeypatch):
                                          'is_primary': True}]}],
            'edges': []}
     monkeypatch.setattr(graph_schema_store, 'is_schema_exist', lambda i, n: False)
-    monkeypatch.setattr(graph_schema_store, 'insert_schema', lambda **kw: None)
+    monkeypatch.setattr(graph_schema_store, 'insert_schemas', lambda records, created_by: None)
 
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w') as archive:

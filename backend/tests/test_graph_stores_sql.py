@@ -154,6 +154,23 @@ def test_schema_store_insert_serializes_schema_obj(monkeypatch):
     assert cursor.executed[0][1][1] is None
 
 
+def test_schema_store_insert_schemas_uses_one_connection(monkeypatch):
+    """整批模板在同一连接（同一事务）里插入，任一行失败则整批回滚。"""
+    from graph.repository import graph_schema_store as store
+
+    cursor = FakeCursor()
+    conn = FakeConn(cursor)
+    opened = []
+    monkeypatch.setattr(store, 'connection', lambda: opened.append(1) or conn)
+    store.insert_schemas([
+        {'schema_id': 's1', 'schema_name': 'one', 'schema_desc': 'd', 'schema_obj': {'a': 1}},
+        {'schema_id': 's2', 'schema_name': 'two', 'schema_desc': '', 'schema_obj': None},
+    ], created_by='u')
+    assert len(opened) == 1
+    assert [params for _, params in cursor.executed] == [
+        ('s1', '{"a": 1}', 'one', 'd', 'u', 0), ('s2', None, 'two', '', 'u', 0)]
+
+
 def test_schema_store_delete_and_update(monkeypatch):
     from graph.repository import graph_schema_store as store
 
